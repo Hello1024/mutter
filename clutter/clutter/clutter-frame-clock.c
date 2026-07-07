@@ -165,7 +165,25 @@ struct _ClutterFrameClock
   char *output_name;
 
   GQueue *deferred_times;
+
+  /* Loop-avoidance for repeated "update now" idle-recovery scheduling
+   * (see calculate_next_update_time_us()). If the same stale presentation
+   * keeps triggering an immediate reschedule without a new presentation
+   * ever completing, back off instead of busy-looping.
+   */
+  int64_t stalled_catchup_reference_presentation_time_us;
+  int stalled_catchup_streak;
 };
+
+/* Number of consecutive "update now" idle-recovery reschedules permitted
+ * against the same last-known presentation before throttling down to a
+ * once-per-refresh-interval retry cadence. Chosen to preserve the low
+ * latency benefit of immediate catch-up for the normal case (recovering
+ * from a brief idle period) while bounding worst-case CPU use if a stage
+ * view's presentation pipeline has stalled (e.g. lost presentation
+ * feedback) and is never going to complete on its own.
+ */
+#define STALLED_CATCHUP_STREAK_LIMIT 3
 
 G_DEFINE_TYPE (ClutterFrameClock, clutter_frame_clock,
                G_TYPE_OBJECT)
@@ -988,13 +1006,55 @@ calculate_next_update_time_us (ClutterFrameClock *frame_clock,
                          next_presentation_time_us,
                          next_smooth_presentation_time_us))
     {
-      *out_next_update_time_us = now_us;
+      /* Normally, waking up "now" to catch up after an idle period is
+       * correct and desirable for latency. But if the *same* stale
+       * presentation keeps triggering this path over and over, dispatch
+       * is not reaching a fresh presentation (e.g. presentation feedback
+       * for this stage view stopped arriving), and unconditionally
+       * clamping to "now" turns into an unbounded busy loop: the timerfd
+       * gets rearmed for an already-past deadline every single main loop
+       * iteration, so poll() never blocks. Detect the repeat and throttle
+       * to a normal refresh-interval cadence instead of retrying at
+       * whatever rate the CPU can sustain.
+       */
+      if (frame_clock->stalled_catchup_reference_presentation_time_us ==
+          last_presentation_time_us)
+        frame_clock->stalled_catchup_streak++;
+      else
+        {
+          frame_clock->stalled_catchup_reference_presentation_time_us =
+            last_presentation_time_us;
+          frame_clock->stalled_catchup_streak = 1;
+        }
+
+      if (frame_clock->stalled_catchup_streak > STALLED_CATCHUP_STREAK_LIMIT)
+        {
+          if (frame_clock->stalled_catchup_streak ==
+              STALLED_CATCHUP_STREAK_LIMIT + 1)
+            {
+              g_warning ("Frame clock for %s retried an idle-recovery "
+                         "update %d times without a new presentation "
+                         "completing; throttling to avoid spinning",
+                         frame_clock->output_name ? frame_clock->output_name
+                                                   : "(unknown)",
+                         frame_clock->stalled_catchup_streak);
+            }
+
+          *out_next_update_time_us = now_us + refresh_interval_us;
+        }
+      else
+        {
+          *out_next_update_time_us = now_us;
+        }
+
       *out_next_presentation_time_us = next_presentation_time_us;
       if (out_is_target_presentation_time)
         *out_is_target_presentation_time = FALSE;
     }
   else
     {
+      frame_clock->stalled_catchup_streak = 0;
+
       if (next_presentation_time_us - max_update_time_estimate_us < now_us)
         {
           int64_t min_update_time_estimate_us =
