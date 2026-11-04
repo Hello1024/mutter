@@ -1098,7 +1098,7 @@ clutter_timeline_do_frame (ClutterTimeline *timeline)
       /* Handle loop or stop */
       ClutterTimelineDirection saved_direction = priv->direction;
       gint elapsed_time_delta = priv->msecs_delta;
-      guint overflow_msecs = priv->elapsed_time;
+      gint64 overflow_msecs = priv->elapsed_time;
       gint end_msecs;
 
       /* Update the current elapsed time in case the signal handlers
@@ -1187,11 +1187,26 @@ clutter_timeline_do_frame (ClutterTimeline *timeline)
 
       if (priv->repeat_count != 0)
         {
-          /* We try and interpolate smoothly around a loop */
+          gint64 overshoot_msecs;
+
+          /* We try and interpolate smoothly around a loop. If a single
+           * frame overshot by more than a whole iteration (e.g. a long
+           * stall with a short duration), clamp instead of letting
+           * elapsed_time escape the [0, duration] range: an out-of-range
+           * value means is_complete() never becomes true again and the
+           * timeline keeps the frame clock busy forever.
+           */
           if (saved_direction == CLUTTER_TIMELINE_FORWARD)
-            priv->elapsed_time = overflow_msecs - priv->duration;
+            overshoot_msecs = overflow_msecs - priv->duration;
           else
-            priv->elapsed_time = priv->duration + overflow_msecs;
+            overshoot_msecs = -overflow_msecs;
+
+          overshoot_msecs = CLAMP (overshoot_msecs, 0, (gint64) priv->duration);
+
+          if (saved_direction == CLUTTER_TIMELINE_FORWARD)
+            priv->elapsed_time = overshoot_msecs;
+          else
+            priv->elapsed_time = priv->duration - overshoot_msecs;
 
           /* Or if the direction changed, we try and bounce */
           if (priv->direction != saved_direction)
